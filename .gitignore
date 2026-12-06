@@ -1,0 +1,29 @@
+# .NET / MSBuild build output
+[Bb]in/
+[Oo]bj/
+
+# C/C++ build intermediates
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.lib
+
+# Test run outputs
+*_result.txt
+*_check.txt
+testbench_check.txt
+logs/
+ProcessLogger/logs/
+
+# User settings / IDE
+.vs/
+*.user
+
+# OS
+Thumbs.db
+.DS_Store
+
+# stray test output
+out.txt
