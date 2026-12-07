@@ -52,9 +52,7 @@ public sealed unsafe class ProbeTracer : ITracer
 
     private string Loop()
     {
-        string probe = ProbePath.Resolve(_opt);
-        if (!File.Exists(probe))
-            return $"プローブ DLL が見つかりません: {probe}";
+        var probes = ProbePath.Resolve(_opt);
 
         // ---- 対象を起動 ----
         bool suspend = !_opt.ProbeInjectAfterStart;
@@ -71,7 +69,7 @@ public sealed unsafe class ProbeTracer : ITracer
         if (!suspend) Thread.Sleep(300);   // 起動後注入: ローダー初期化を待つ
 
         _session = new ProbeSession(_opt, _out, () => Interlocked.Increment(ref _seq),
-            _hProcess, pid, probe, _dllName, _funcNames);
+            _hProcess, pid, probes, _dllName, _funcNames);
         // 中断起動のときは注入成功後に本スレッドを再開する
         string result = _session.Run(suspend ? pi.hThread : 0);
         Native.CloseHandle(pi.hThread);
@@ -84,20 +82,30 @@ public sealed unsafe class ProbeTracer : ITracer
     private const uint CREATE_SUSPENDED = 0x4;
 }
 
-/// <summary>プローブ DLL (PLProbe64.dll) のパス解決。</summary>
+/// <summary>プローブ関連ファイル (PLProbe64.dll / PLProbe32.dll / PLInject32.exe) のパス解決。</summary>
 internal static class ProbePath
 {
-    public static string Resolve(TraceOptions opt)
+    public static ProbeBinaries Resolve(TraceOptions opt)
     {
-        if (!string.IsNullOrWhiteSpace(opt.ProbeDllPath)) return opt.ProbeDllPath;
+        var b = new ProbeBinaries
+        {
+            Probe64 = !string.IsNullOrWhiteSpace(opt.ProbeDllPath) ? opt.ProbeDllPath : Find("PLProbe64.dll"),
+            Probe32 = Find("PLProbe32.dll"),
+            Broker32 = Find("PLInject32.exe"),
+        };
+        return b;
+    }
+
+    private static string Find(string name)
+    {
         string baseDir = AppContext.BaseDirectory;
         string[] candidates =
         {
-            Path.Combine(baseDir, "PLProbe64.dll"),
-            Path.Combine(baseDir, "..", "..", "..", "..", "Probe", "bin", "PLProbe64.dll"),
+            Path.Combine(baseDir, name),
+            Path.Combine(baseDir, "..", "..", "..", "..", "Probe", "bin", name),
         };
         foreach (var c in candidates)
             if (File.Exists(c)) return Path.GetFullPath(c);
-        return Path.Combine(baseDir, "PLProbe64.dll");
+        return Path.Combine(baseDir, name);
     }
 }

@@ -15,10 +15,18 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>
 
-  <!-- プローブ DLL を出力先へコピー (別途 Probe\build.bat でビルドしておく) -->
+  <!-- プローブ一式を出力先へコピー (x64: build.bat, x86: build32.bat でビルドしておく) -->
   <ItemGroup>
     <None Include="..\Probe\bin\PLProbe64.dll" Condition="Exists('..\Probe\bin\PLProbe64.dll')">
       <Link>PLProbe64.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\Probe\bin\PLProbe32.dll" Condition="Exists('..\Probe\bin\PLProbe32.dll')">
+      <Link>PLProbe32.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\Probe\bin\PLInject32.exe" Condition="Exists('..\Probe\bin\PLInject32.exe')">
+      <Link>PLInject32.exe</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>

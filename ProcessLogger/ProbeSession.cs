@@ -1,8 +1,17 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
 namespace ProcessLogger;
+
+/// <summary>プローブ関連の実行ファイル一式のパス。</summary>
+internal sealed class ProbeBinaries
+{
+    public string Probe64 = "";   // PLProbe64.dll (x64 対象に自前注入)
+    public string Probe32 = "";   // PLProbe32.dll (x86 対象にブローカー経由で注入)
+    public string Broker32 = "";  // PLInject32.exe (x86 注入ブローカー)
+}
 
 /// <summary>
 /// 1 プロセス分のインラインフック計測コア。すでに開いたプロセスハンドルを受け取り、
@@ -17,7 +26,7 @@ internal sealed unsafe class ProbeSession
     private readonly Func<long> _nextSeq;
     private readonly string _dllName;
     private readonly string[] _funcNames;
-    private readonly string _probePath;
+    private readonly ProbeBinaries _probes;
     private readonly IntPtr _hProcess;
     private readonly int _pid;
 
@@ -39,14 +48,14 @@ internal sealed unsafe class ProbeSession
     public int Pid => _pid;
 
     public ProbeSession(TraceOptions opt, ConcurrentQueue<LogEntry> output, Func<long> nextSeq,
-        IntPtr hProcess, int pid, string probePath, string dllName, string[] funcNames)
+        IntPtr hProcess, int pid, ProbeBinaries probes, string dllName, string[] funcNames)
     {
         _opt = opt;
         _out = output;
         _nextSeq = nextSeq;
         _hProcess = hProcess;
         _pid = pid;
-        _probePath = probePath;
+        _probes = probes;
         _dllName = dllName;
         _funcNames = funcNames;
     }
@@ -96,11 +105,23 @@ internal sealed unsafe class ProbeSession
         HWrite(Shm.H_consumerState, Shm.CONSUMER_ACTIVE);
         HWrite(Shm.H_heartbeat, (ulong)Environment.TickCount64);
 
-        // ---- 注入 ----
-        string? err = InjectAndStart(_hProcess, _probePath);
+        // ---- 注入 (対象のビット数で分岐) ----
+        bool targetX64 = Is64Bit(_hProcess);
+        string? err;
+        if (targetX64)
+        {
+            if (!File.Exists(_probes.Probe64)) return $"プローブ DLL が見つかりません: {_probes.Probe64}";
+            err = InjectAndStart(_hProcess, _probes.Probe64);          // x64: 自前で注入
+        }
+        else
+        {
+            if (!File.Exists(_probes.Probe32)) return $"32bit プローブが見つかりません: {_probes.Probe32}";
+            if (!File.Exists(_probes.Broker32)) return $"32bit 注入ブローカーが見つかりません: {_probes.Broker32}";
+            err = InjectViaBroker(_probes.Broker32, _probes.Probe32);  // x86: ブローカー経由で注入
+        }
         if (err != null) return err;
         if (resumeThread != 0) ResumeThread(resumeThread);
-        Log(LogKind.Info, $"プローブを注入しました (pid={_pid})");
+        Log(LogKind.Info, $"プローブを注入しました (pid={_pid}, {(targetX64 ? "x64" : "x86")})");
 
         // ---- 記録を読む ----
         long readIdx = 0;
@@ -262,6 +283,29 @@ internal sealed unsafe class ProbeSession
         return rc == 0 ? null : $"ProbeStart が失敗しました (rc={rc})";
     }
 
+    // x86 対象: 同一ビット数の注入ブローカー (PLInject32.exe) に代行させる。
+    // 共有メモリは名前付き (Local\ProcessLoggerProbe_<pid>) なので、ブローカーは ProbeStart(0) を
+    // 呼ぶだけでよく、プローブ側が自分の pid で名前から開く (ハンドル複製は不要)。
+    private string? InjectViaBroker(string brokerExe, string probe32)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(brokerExe)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = Path.GetDirectoryName(brokerExe) ?? "",
+            };
+            psi.ArgumentList.Add(_pid.ToString());
+            psi.ArgumentList.Add(probe32);
+            using var p = Process.Start(psi);
+            if (p == null) return "注入ブローカーを起動できませんでした";
+            if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return "32bit 注入がタイムアウトしました"; }
+            return p.ExitCode == 0 ? null : $"32bit 注入に失敗しました (ブローカー終了コード {p.ExitCode})";
+        }
+        catch (Exception ex) { return "32bit 注入の起動に失敗: " + ex.Message; }
+    }
+
     private static ulong FindRemoteModule(IntPtr hProc, string name)
     {
         int pid = GetProcessId(hProc);
@@ -378,7 +422,7 @@ internal sealed unsafe class ProbeSession
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)] private static extern IntPtr GetModuleHandleW(string? name);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Ansi, ExactSpelling = true)] private static extern IntPtr GetProcAddress(IntPtr h, string name);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern IntPtr LoadLibraryW(string path);
-    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr CreateFileMappingW(IntPtr hFile, IntPtr sa, uint prot, uint hi, uint lo, string name);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern IntPtr CreateFileMappingW(IntPtr hFile, IntPtr sa, uint prot, uint hi, uint lo, string name);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern byte* MapViewOfFile(IntPtr h, uint access, uint hi, uint lo, nint bytes);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool UnmapViewOfFile(byte* addr);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr CreateToolhelp32Snapshot(uint flags, int pid);

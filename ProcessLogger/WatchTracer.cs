@@ -58,9 +58,7 @@ public sealed unsafe class WatchTracer : ITracer
 
     private string Loop()
     {
-        string probe = ProbePath.Resolve(_opt);
-        if (!File.Exists(probe))
-            return $"プローブ DLL が見つかりません: {probe}";
+        var probes = ProbePath.Resolve(_opt);
         if (string.IsNullOrWhiteSpace(_exeName))
             return "対象 exe のファイル名が指定されていません";
 
@@ -69,7 +67,7 @@ public sealed unsafe class WatchTracer : ITracer
         int poll = Math.Max(30, _opt.WatchPollMs);
         while (_mode == 0)
         {
-            ScanOnce(probe);
+            ScanOnce(probes);
             // 停止要求に素早く反応できるよう、ポーリング間隔は細かく分けて待つ
             for (int waited = 0; waited < poll && _mode == 0; waited += 30)
                 Thread.Sleep(Math.Min(30, poll - waited));
@@ -91,14 +89,14 @@ public sealed unsafe class WatchTracer : ITracer
     }
 
     /// <summary>1 回ぶんの走査: 新規プロセスを探してアタッチし、消えた PID を掃除する。</summary>
-    private void ScanOnce(string probe)
+    private void ScanOnce(ProbeBinaries probes)
     {
         foreach (int pid in ProbeSession.FindProcessesByExeName(_exeName))
         {
             lock (_lock) { if (_handled.Contains(pid)) continue; }
             // 対象 DLL がまだロードされていなければ、次回に回す (まだ handled にしない)
             if (ProbeSession.ModuleBase(pid, _dllName) == 0) continue;
-            Attach(pid, probe);
+            Attach(pid, probes);
         }
 
         // 消えた PID を handled から外す (PID 再利用で新しいプロセスを拾えるように)
@@ -110,7 +108,7 @@ public sealed unsafe class WatchTracer : ITracer
         }
     }
 
-    private void Attach(int pid, string probe)
+    private void Attach(int pid, ProbeBinaries probes)
     {
         lock (_lock) { if (!_handled.Add(pid)) return; }  // 二重アタッチ防止
 
@@ -120,15 +118,9 @@ public sealed unsafe class WatchTracer : ITracer
             Log(LogKind.Error, $"プロセスを開けません (pid={pid})。権限が足りない可能性があります");
             return;
         }
-        if (!ProbeSession.Is64Bit(h))
-        {
-            Log(LogKind.Info, $"32bit プロセスのためスキップ (pid={pid})");
-            Native.CloseHandle(h);
-            return;
-        }
 
         var session = new ProbeSession(_opt, _out, () => Interlocked.Increment(ref _seq),
-            h, pid, probe, _dllName, _funcNames);
+            h, pid, probes, _dllName, _funcNames);
 
         var worker = new Thread(() =>
         {
@@ -136,7 +128,9 @@ public sealed unsafe class WatchTracer : ITracer
             {
                 Interlocked.Increment(ref _attachedTotal);
                 Log(LogKind.Info, $"アタッチしました (pid={pid})");
-                session.Run(0);
+                string r = session.Run(0);
+                // 注入失敗などは RunCore の戻り値で返るため、監視版でも結果を残す
+                Log(session.Hooked == 0 && !session.Detached ? LogKind.Error : LogKind.Info, $"(pid={pid}) {r}");
                 Interlocked.Add(ref _hookedTotal, session.Hooked);
                 Interlocked.Add(ref _droppedTotal, session.Dropped);
             }

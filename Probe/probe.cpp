@@ -15,6 +15,12 @@
 #include "shm.h"
 #include "MinHook.h"
 
+#if defined(_M_IX86)
+// x86 では __stdcall の dllexport 名が装飾される (_ProbeStart@4)。注入側は "ProbeStart" で
+// 探すため、装飾なしの名前でエクスポートし直す。(スレッド入口なので __stdcall は維持する。)
+#pragma comment(linker, "/EXPORT:ProbeStart=_ProbeStart@4")
+#endif
+
 // ---------------------------------------------------------------- 関数ごとの情報
 struct FuncCtx {
     void* trampoline;        // +0 元の関数 (stub.asm が [r10] を call する)
@@ -25,6 +31,9 @@ struct FuncCtx {
 };
 
 extern "C" void ProbeEnter();     // stub.asm の入口 (per-func スタブが jmp してくる)
+#ifndef _M_X64
+extern "C" void ProbeReturn();    // x86: 末尾呼び出しの検出に戻り先スロットの値と比較する
+#endif
 
 // ローダーロック (MinHook の実行をローダーと直列化し、デッドロックを防ぐ)
 typedef LONG(NTAPI* PL_LdrLock)(ULONG flags, ULONG* disp, ULONG_PTR* cookie);
@@ -59,7 +68,7 @@ static void* g_veh;     // 一次例外ハンドラのハンドル
 
 // スレッドごとのシャドウスタック。例外や longjmp で巻き戻された関数の「戻り」は
 // ProbeOnExit が呼ばれないので、次の入口/戻りのときに frameRsp を比べて検出する。
-struct ShadowFrame { FuncCtx* ctx; uint64_t frameRsp; uint64_t realRet; uint64_t tick; uint32_t depth; };
+struct ShadowFrame { FuncCtx* ctx; uintptr_t frameRsp; uintptr_t realRet; uint64_t tick; uint32_t depth; };
 static constexpr int SHADOW_MAX = 4096;
 static __declspec(thread) ShadowFrame t_stack[SHADOW_MAX];
 static __declspec(thread) int t_sp;         // 次に積む位置 (= 現在の深さ)
@@ -82,7 +91,11 @@ static inline uint64_t Now()
     return (uint64_t)q.QuadPart;
 }
 
-static inline uint32_t CurrentTid() { return __readgsdword(0x48); }   // TEB.ClientId.UniqueThread
+#ifdef _M_X64
+static inline uint32_t CurrentTid() { return __readgsdword(0x48); }   // TEB.ClientId.UniqueThread (x64)
+#else
+static inline uint32_t CurrentTid() { return __readfsdword(0x24); }   // TEB.ClientId.UniqueThread (x86)
+#endif
 
 static void SetMessage(const wchar_t* fmt, ...)
 {
@@ -98,11 +111,11 @@ static void SetMessage(const wchar_t* fmt, ...)
 static inline PlRecord* Reserve(PlHeader* h, int64_t& idx)
 {
     if (h->consumerState != PL_CONSUMER_ACTIVE) return nullptr;
-    idx = _InterlockedIncrement64(&h->writeIdx) - 1;
+    idx = InterlockedIncrement64((volatile LONGLONG*)&h->writeIdx) - 1;
     if ((uint64_t)(idx - h->readIdx) >= h->capacity) {
         // 満杯: 記録側が読み進めるまで待つ (記録の取りこぼしを避ける)
         for (int spin = 0; (uint64_t)(idx - h->readIdx) >= h->capacity; ++spin) {
-            if (h->consumerState != PL_CONSUMER_ACTIVE) { _InterlockedIncrement64(&h->dropped); return nullptr; }
+            if (h->consumerState != PL_CONSUMER_ACTIVE) { InterlockedIncrement64((volatile LONGLONG*)&h->dropped); return nullptr; }
             if (spin < 64) _mm_pause(); else SwitchToThread();
         }
     }
@@ -151,6 +164,7 @@ static inline void UnwindAbandoned(PlHeader* h, uint64_t curFrameRsp, uint64_t t
     }
 }
 
+#ifdef _M_X64
 // ProbeReturn の言語ハンドラ。非フレーム方式では対象関数の戻り先スロットを ProbeReturn に
 // 差し替えているため、対象関数の中 (や、その下位) から例外が投げられて巻き戻ると、OS の
 // 巻き戻しは本来の戻り先の代わりに ProbeReturn のアドレスにたどり着く。ここで控えておいた
@@ -202,11 +216,13 @@ static LONG CALLBACK ProbeVeh(PEXCEPTION_POINTERS)
         *(uint64_t*)t_stack[i].frameRsp = t_stack[i].realRet;
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#endif // _M_X64
 
 // ---------------------------------------------------------------- stub.asm から呼ばれる
 // 入口。記録し、シャドウスタックへ積む。戻り先を差し替えてよいとき 1 を返す。
 // (シャドウ満杯などで積めないときは 0 を返し、スタブは差し替えずに素通りさせる。
 //  こうすれば ProbeReturn は必ず対応するシャドウ要素を持ち、本当の戻り先を復元できる。)
+#ifdef _M_X64
 extern "C" uint64_t ProbeOnEnter(FuncCtx* ctx, const uint64_t* regs, uint64_t frameId)
 {
     uint64_t t = Now();
@@ -243,7 +259,73 @@ extern "C" uint64_t ProbeOnExit(uint64_t frameId, uint64_t rax)
     if (t_sp > 0) { ShadowFrame f = t_stack[--t_sp]; if (h) EmitExit(h, f, t, PL_REC_RET, rax); return f.realRet; }
     return 0;
 }
+#else // x86
 
+// 入口 (x86)。frameId = 戻り先スロットのアドレス (= 到達時 esp)。
+extern "C" unsigned ProbeOnEnter(FuncCtx* ctx, const uint32_t* regs, uint32_t frameId)
+{
+    uint64_t t = Now();
+    if (t_sp >= SHADOW_MAX) return 0;   // 積めない: 戻り先を差し替えない (素通り)
+
+    PlHeader* h = g_hdr;
+    bool active = h && ctx->gen == g_gen;
+    if (active) UnwindAbandoned(h, frameId, t);
+
+    uintptr_t realRet = *(uintptr_t*)(uintptr_t)frameId;   // 差し替え前なので本当の戻り先
+
+    // 末尾呼び出し (tail call) 対策:
+    //   /O2 の `return f(x);` は `jmp f` にされ、呼び出し元と戻り先スロットを共有する。
+    //   呼び出し元がフック済みだと、このスロットは既に ProbeReturn に差し替わっている。
+    //   二重スワップ/二重シャドウ (= 同じ frameId の重複) を作ると戻りが壊れて落ちるため、
+    //   その場合は CALL だけ記録し、スワップもシャドウ追加もしない (素通り)。
+    if (realRet == (uintptr_t)&ProbeReturn) {
+        if (active) {
+            uintptr_t trueRet = realRet;
+            for (int i = t_sp - 1; i >= 0; --i)
+                if (t_stack[i].frameRsp == (uintptr_t)frameId) { trueRet = t_stack[i].realRet; break; }
+            uint64_t regs64[4] = { regs[0], regs[1], regs[2], regs[3] };
+            EmitCall(h, ctx, (uint32_t)t_sp + 1, t, regs64, trueRet);
+        }
+        return 0;   // 既に ProbeReturn。スワップしない
+    }
+
+    uint32_t depth = (uint32_t)t_sp + 1;
+    t_stack[t_sp++] = ShadowFrame{ ctx, (uintptr_t)frameId, realRet, t, depth };
+
+    if (active) {
+        uint64_t regs64[4] = { regs[0], regs[1], regs[2], regs[3] };
+        EmitCall(h, ctx, depth, t, regs64, realRet);
+    }
+    uint64_t start = Now();
+    t_stack[t_sp - 1].tick = start;
+    return 1;
+}
+
+// 正常な戻り (x86)。espAfter = 戻り直後の esp。ret N の N がわからなくても、espAfter より
+// 下 (frameRsp < espAfter) のフレーム群がこの戻りに属する。そのうち最も浅い (frameRsp 最大)
+// ものが戻り対象フレーム、それより深いものは例外などで取り残された巻き戻し。
+extern "C" unsigned ProbeOnExit(uint32_t espAfter, uint32_t retlo)
+{
+    uint64_t t = Now();
+    PlHeader* h = g_hdr;
+
+    int reti = -1;
+    for (int i = t_sp - 1; i >= 0 && t_stack[i].frameRsp < espAfter; --i) reti = i;
+    if (reti < 0) {
+        // 想定外 (対応フレームなし)。クラッシュ回避のため最後に積んだものを返す。
+        if (t_sp > 0) { ShadowFrame f = t_stack[--t_sp]; if (h) EmitExit(h, f, t, PL_REC_RET, retlo); return (unsigned)f.realRet; }
+        return 0;
+    }
+    for (int i = t_sp - 1; i > reti; --i)        // reti より深い = 取り残し
+        if (h) EmitExit(h, t_stack[i], t, PL_REC_UNWIND, 0);
+    ShadowFrame f = t_stack[reti];
+    if (h) EmitExit(h, f, t, PL_REC_RET, retlo);
+    t_sp = reti;
+    return (unsigned)f.realRet;
+}
+#endif
+
+#ifdef _M_X64
 // 関数の .xdata に言語ハンドラ (C++ 例外 / SEH) があるか。ある関数をインライン
 // フックすると、例外が自分のスタブフレームを通るときに例外処理やスタッククッキーが
 // 壊れて対象プロセスが落ちるので、そういう関数はフックしない。
@@ -263,14 +345,22 @@ static bool HasLanguageHandler(void* addr)
     }
     return false;
 }
+#endif // _M_X64
 
 // ---------------------------------------------------------------- フック
 static void* MakeStub(uint8_t* p, FuncCtx* ctx)
 {
+#ifdef _M_X64
     // mov r10, imm64 ; jmp qword ptr [rip+0] ; dq ProbeEnter
     p[0] = 0x49; p[1] = 0xBA; *(uint64_t*)(p + 2) = (uint64_t)ctx;
     p[10] = 0xFF; p[11] = 0x25; *(uint32_t*)(p + 12) = 0;
     *(uint64_t*)(p + 16) = (uint64_t)&ProbeEnter;
+#else
+    // mov eax, ctx ; jmp dword ptr [p+11] ; dd ProbeEnter   (ctx を eax で受け渡す)
+    p[0] = 0xB8; *(uint32_t*)(p + 1) = (uint32_t)(uintptr_t)ctx;
+    p[5] = 0xFF; p[6] = 0x25; *(uint32_t*)(p + 7) = (uint32_t)(uintptr_t)(p + 11);
+    *(uint32_t*)(p + 11) = (uint32_t)(uintptr_t)&ProbeEnter;
+#endif
     return p;
 }
 
@@ -303,7 +393,9 @@ static void HookModuleLocked(uint8_t* base, uint32_t size)
         // 非フレーム方式 + ProbeReturnHandler により、例外が通っても安全に巻き戻せるので
         // 既定では除外しない。PL_SKIP_EH=1 のときだけ、例外処理を持つ関数をフックしない
         // (保守的な保険モード)。
+#ifdef _M_X64
         if (g_skipEh && HasLanguageHandler(target)) { f.status = PL_FN_SKIP_EH; skippedEh++; continue; }
+#endif
         FuncCtx* ctx;
         auto it = g_ctxByTarget->find(target);
         if (it != g_ctxByTarget->end()) {
@@ -558,7 +650,9 @@ extern "C" __declspec(dllexport) DWORD WINAPI ProbeStart(LPVOID arg)
 
     bool skipNotify = GetEnvironmentVariableW(L"PL_SKIP_NOTIFY", nullptr, 0) > 0;
     bool skipControl = GetEnvironmentVariableW(L"PL_SKIP_CONTROL", nullptr, 0) > 0;
-    g_skipEh = GetEnvironmentVariableW(L"PL_SKIP_EH", nullptr, 0) > 0;   // 保険モード (既定 off)
+#ifdef _M_X64
+    g_skipEh = GetEnvironmentVariableW(L"PL_SKIP_EH", nullptr, 0) > 0;   // 保険モード (既定 off, x64 のみ)
+#endif
 
     if (!g_LdrLock) {
         HMODULE nt = GetModuleHandleW(L"ntdll.dll");
@@ -568,9 +662,12 @@ extern "C" __declspec(dllexport) DWORD WINAPI ProbeStart(LPVOID arg)
     if (!g_hookReq) g_hookReq = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!g_hookDone) g_hookDone = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
+#ifdef _M_X64
     // 例外巻き戻しで対象が落ちないよう、戻り先アドレスをアンスワップする一次ハンドラを登録。
     // 先頭 (first) に登録し、他のどのハンドラより先に動かす。
+    // (x86 は SEH が FS チェーン方式で戻りアドレス差し替えの影響を受けないため不要。)
     if (!g_veh) g_veh = AddVectoredExceptionHandler(1, ProbeVeh);
+#endif
 
     if (!skipControl) {
         HANDLE th = CreateThread(nullptr, 0, ControlThread, nullptr, 0, nullptr);

@@ -46,7 +46,8 @@ public static class PeAnalyzer
 
         int fh = pe + 4;
         ushort machine = U16(d, fh);
-        if (machine != 0x8664) throw new InvalidDataException($"x64 の DLL ではありません (Machine=0x{machine:X4})。このツールは 64bit 専用です。");
+        if (machine != 0x8664 && machine != 0x014C)
+            throw new InvalidDataException($"対応していない Machine です (0x{machine:X4})。x64 (0x8664) または x86 (0x014C) の DLL を指定してください。");
         int numSections = U16(d, fh + 2);
         uint timeStamp = U32(d, fh + 4);
         uint symTablePtr = U32(d, fh + 8);
@@ -54,11 +55,21 @@ public static class PeAnalyzer
         int optSize = U16(d, fh + 16);
 
         int opt = fh + 20;
-        if (U16(d, opt) != 0x20B) throw new InvalidDataException("PE32+ (64bit) ではありません。");
-        ulong imageBase = U64(d, opt + 24);
-        uint sizeOfImage = U32(d, opt + 56);
-        uint numDirs = U32(d, opt + 108);
-        (uint rva, uint size) Dir(int i) => i < numDirs ? (U32(d, opt + 112 + i * 8), U32(d, opt + 116 + i * 8)) : (0, 0);
+        ushort optMagic = U16(d, opt);
+        // PE32 (x86) = 0x10B, PE32+ (x64) = 0x20B。両者で ImageBase の幅と
+        // データディレクトリの位置が異なる。
+        bool pe32Plus = optMagic == 0x20B;
+        if (optMagic != 0x20B && optMagic != 0x10B)
+            throw new InvalidDataException($"不明なオプショナルヘッダ形式です (Magic=0x{optMagic:X4})。");
+        if (pe32Plus != (machine == 0x8664))
+            throw new InvalidDataException("Machine とオプショナルヘッダのビット数が一致しません。");
+
+        ulong imageBase = pe32Plus ? U64(d, opt + 24) : U32(d, opt + 28);
+        uint sizeOfImage = U32(d, opt + 56);   // SizeOfImage は PE32/PE32+ で同じ位置
+        int dirCountOff = pe32Plus ? 108 : 92;  // NumberOfRvaAndSizes
+        int dirBaseOff = pe32Plus ? 112 : 96;   // データディレクトリ配列の先頭
+        uint numDirs = U32(d, opt + dirCountOff);
+        (uint rva, uint size) Dir(int i) => i < numDirs ? (U32(d, opt + dirBaseOff + i * 8), U32(d, opt + dirBaseOff + 4 + i * 8)) : (0, 0);
 
         var sections = new List<Section>();
         int sh = opt + optSize;
